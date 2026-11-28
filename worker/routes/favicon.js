@@ -1,0 +1,275 @@
+import { isValidFaviconKey } from '../utils/faviconKey.js';
+import { acceptImageType } from '../utils/imageType.js';
+import { isAllowedDomain } from '../utils/domain.js';
+import { readBytes } from '../utils/readBytes.js';
+import { fetchWithRedirects } from '../utils/fetch.js';
+import { errorResponse, notConfiguredError } from '../utils/http.js';
+
+// GET /api/favicon/:domain - 代理并缓存网站图标
+// <img> 标签无法携带 Basic Auth 头，此端点在认证门中放行（详见 auth.js）、由处理器自验 ?k= 持证；
+// 域名由调用方提供、输出为公开网站图标，不含任何用户数据
+export const MAX_ICON_BYTES = 512 * 1024; // 512KB 上限，拦截异常大文件（导出供测试断言流式截断阈值）
+const CACHE_TTL = 2592000; // 成功结果缓存 30 天（Cloudflare Cache API + 浏览器）
+const REFRESH_AFTER = 604800; // SWR 后台重探周期 7 天：过期即回旧图、后台刷新，用户永不为重探等待
+const MISS_TTL = 600; // 失败结果缓存 10 分钟，避免对不可达站点反复探测
+const SOURCE_TIMEOUT = 3000; // 单源超时（毫秒）
+const TOTAL_BUDGET_MS = 5000; // 整个请求的硬预算（含 body 读取），到点统一取消
+const MAX_HTML_CANDIDATES = 3; // HTML 图标声明最多尝试的候选数
+const MAX_HTML_BYTES = 256 * 1024; // 首页 HTML 只读前 256KB（图标声明集中在 head 区）
+
+// 所有 favicon 响应统一带安全头（响应进缓存后一并生效）：
+// CSP sandbox 让响应即使被以文档方式打开也不透明源、脚本禁行；nosniff 防类型嗅探
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': 'sandbox'
+};
+
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+
+// 手动跟随重定向已下沉 utils/fetch.js（与 pageMeta 共用）
+
+// 流式读取与 abort 竞速已下沉 utils/readBytes.js（与 pageMeta 共用）
+
+// 流式读取图片体，超过 maxBytes 拒收（大小校验内聚在此，调用方只管定型）
+async function readImageBytes(res, maxBytes, signal) {
+  const all = await readBytes(res, maxBytes, signal);
+  if (all.byteLength === 0 || all.byteLength > maxBytes) throw new Error('图片大小越界');
+  return all.buffer;
+}
+
+// 从首页 HTML 提取 <link> 图标声明（rel 含 icon / apple-touch-icon）
+function parseIconLinks(html) {
+  const links = [];
+  const tagRe = /<link\b[^>]*>/gi;
+  let m;
+  while ((m = tagRe.exec(html))) {
+    const tag = m[0];
+    // rel 取完整属性值（含引号内空格）：多令牌如 "shortcut icon" 不在空白处截断
+    const relMatch = tag.match(/\brel\s*=\s*("([^"]*)"|'([^']*)'|([^\s>]+))/i) || [];
+    const rel = relMatch[2] ?? relMatch[3] ?? relMatch[4] ?? '';
+    if (!/(^|\s)(shortcut\s+)?icon(\s|$)|apple-touch-icon/i.test(rel)) continue;
+    const href = (tag.match(/\bhref\s*=\s*["']?([^"'\s>]+)/i) || [])[1];
+    if (!href) continue;
+    const sizes = (tag.match(/\bsizes\s*=\s*["']?([^"'\s>]+)/i) || [])[1] || '';
+    links.push({ href: href.replace(/&amp;/g, '&'), sizes, isApple: /apple/i.test(rel) });
+  }
+  return links;
+}
+
+// 候选排序：apple-touch-icon 优先（通常尺寸最大），同类按 sizes 最大边长降序，无声明按 32px 兜底
+function candidateCompare(a, b) {
+  if (a.isApple !== b.isApple) return a.isApple ? -1 : 1;
+  const sizeOf = sizes => {
+    const m = (sizes || '').match(/(\d+)\s*[x×]\s*(\d+)/i);
+    return m ? Math.max(parseInt(m[1], 10), parseInt(m[2], 10)) : 32;
+  };
+  return sizeOf(b.sizes) - sizeOf(a.sizes);
+}
+
+// 源 1：解析目标站首页 HTML 的图标声明（现代站点图标大多不在 /favicon.ico，此源显著提升成功率与清晰度）
+async function probeHtmlIcon(domain, signal) {
+  const pageUrl = `https://${domain}/`;
+  const page = await fetchWithRedirects(pageUrl, { signal, timeout: SOURCE_TIMEOUT, headers: { 'User-Agent': BROWSER_UA } });
+  if (!page.ok) throw new Error(`首页 HTTP ${page.status}`);
+  const contentType = (page.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (contentType && !contentType.includes('html')) throw new Error('首页不是 HTML');
+  const html = new TextDecoder().decode(await readBytes(page, MAX_HTML_BYTES, signal));
+
+  const candidates = parseIconLinks(html).sort(candidateCompare).slice(0, MAX_HTML_CANDIDATES);
+  for (const link of candidates) {
+    let iconUrl;
+    try {
+      iconUrl = new URL(link.href, pageUrl).href;
+    } catch {
+      continue;
+    }
+    try {
+      // 与直链源同一探测管线（fetch → 大小校验 → 内容定型），候选失败换下一个
+      return await probeUrl(iconUrl, signal);
+    } catch {
+      continue;
+    }
+  }
+  throw new Error('HTML 图标声明全部失败');
+}
+
+// 直链源：请求 URL 并做响应校验
+async function probeUrl(url, signal) {
+  const res = await fetchWithRedirects(url, { signal, timeout: SOURCE_TIMEOUT, headers: { 'User-Agent': BROWSER_UA } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // 大小校验内聚在 readImageBytes：流式读取，超限立即断开
+  const buffer = await readImageBytes(res, MAX_ICON_BYTES, signal);
+  const mime = acceptImageType(buffer);
+  if (!mime) throw new Error('响应不是合格图片');
+  return { buffer, contentType: mime, source: url };
+}
+
+// 并发竞速：所有源同时启动，第一个成功即 abort 其余在途请求（省出站请求与配额）；
+// outerSignal 为总预算信号，触发时统一取消所有在途源并整体 reject
+function raceProbes(factories, outerSignal) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let remaining = factories.length;
+    const aborts = [];
+    // 统一的 settle 出口：先摘除外部 abort 监听，避免预算信号晚到再触发副作用
+    const detach = () => {
+      if (outerSignal) outerSignal.removeEventListener('abort', onOuterAbort);
+    };
+    const onOuterAbort = () => {
+      for (const abort of aborts) abort();
+      if (!settled) {
+        settled = true;
+        detach();
+        reject(new Error('总预算耗尽'));
+      }
+    };
+    if (outerSignal) {
+      if (outerSignal.aborted) return onOuterAbort();
+      outerSignal.addEventListener('abort', onOuterAbort, { once: true });
+    }
+    for (const factory of factories) {
+      const ctl = new AbortController();
+      aborts.push(() => ctl.abort());
+      factory(ctl.signal).then(
+        result => {
+          if (settled) return;
+          settled = true;
+          detach();
+          for (const abort of aborts) abort();
+          resolve(result);
+        },
+        () => {
+          remaining -= 1;
+          if (remaining === 0 && !settled) {
+            settled = true;
+            detach();
+            reject(new Error('全部源失败'));
+          }
+        }
+      );
+    }
+  });
+}
+
+export async function handle(request, env, params, ctx) {
+  const domain = String(params.domain || '').toLowerCase();
+
+  if (request.method !== 'GET') {
+    return errorResponse('请求方法不支持', 'METHOD_NOT_ALLOWED', 405, SECURITY_HEADERS);
+  }
+
+  if (!env.ADMIN_PASSWORD) {
+    return notConfiguredError(SECURITY_HEADERS);
+  }
+  // 来源校验（fail-closed）：只接受页面内 <img> 请求。
+  // Sec-Fetch-* 是 Fetch 规范 forbidden header，网页脚本无法伪造；
+  // image-only 意味着「新标签页打开图片」会 403（已接受的设计取舍）
+  const dest = request.headers.get('Sec-Fetch-Dest');
+  const site = request.headers.get('Sec-Fetch-Site');
+  if (dest !== 'image' || site !== 'same-origin') {
+    return errorResponse('仅允许页面内图片请求', 'FORBIDDEN_CONTEXT', 403, SECURITY_HEADERS);
+  }
+
+  // 持证校验：k 由登录凭据派生（详见 src/utils/faviconKey.js），未持证不进入任何探测
+  // （request.url 解析包 try/catch：异常 URL 不裸抛，统一落 400）
+  let searchParams;
+  try {
+    searchParams = new URL(request.url).searchParams;
+  } catch {
+    return errorResponse('请求 URL 不合法', 'VALIDATION_ERROR', 400, SECURITY_HEADERS);
+  }
+  const k = searchParams.get('k');
+  if (!(await isValidFaviconKey(k, env))) {
+    return errorResponse('未授权访问', 'UNAUTHORIZED', 401, SECURITY_HEADERS);
+  }
+
+  // 域名格式校验：只放行合法 hostname，杜绝把路径/凭据拼进上游 URL（SSRF）
+  if (!isAllowedDomain(domain)) {
+    return errorResponse('域名格式不合法', 'VALIDATION_ERROR', 400, SECURITY_HEADERS);
+  }
+
+  // Cache API：本地 wrangler dev 与线上均可用，同一图标只探测一次
+  const cache = caches.default;
+  // 键含缓存世代 v（前端随站点设置下发拼进图标 URL）：换代即缓存键整体变化、旧条目作废，
+  // 服务端无需每次读库；v4 前缀为响应头策略版本（类型强制/nosniff + X-Fetched-At）
+  const rawVer = searchParams.get('v') || '1';
+  const ver = /^\d{1,12}$/.test(rawVer) ? rawVer : '1';
+  const cacheKey = new Request(`https://favicon-cache.local/v4/${ver}/${domain}`);
+  const cached = await cache.match(cacheKey);
+  if (cached) {
+    // SWR：带 X-Fetched-At 且已到重探周期的条目，立即返回旧图并后台重探覆盖——
+    // 图标是装饰性资产，旧图完全可用，用户永不为重探等待；重探失败保留旧图。
+    // 无时间戳的旧条目不刷新，沿用其自身 max-age 自然过期
+    const fetchedAt = Number(cached.headers.get('X-Fetched-At') || 0);
+    if (fetchedAt && Date.now() - fetchedAt >= REFRESH_AFTER * 1000) {
+      ctx.waitUntil(refreshIcon(domain, cache, cacheKey));
+    }
+    return cached;
+  }
+
+  const result = await probeIcon(domain);
+  if (!result) {
+    // 全部源失败（含总预算耗尽）：200 空体而非 404——
+    // 浏览器对失败子资源必打控制台日志且无法抑制，200 空体使 <img> 触发 error 事件、
+    // 前端回退首字头像且控制台干净（负面缓存 10 分钟，与前端 FAILED_TTL 对齐）
+    const miss = new Response(null, {
+      status: 200,
+      headers: {
+        ...SECURITY_HEADERS,
+        'Content-Type': 'image/png',
+        'Cache-Control': `public, max-age=${MISS_TTL}`,
+        'X-Fetched-At': String(Date.now())
+      }
+    });
+    ctx.waitUntil(cache.put(cacheKey, miss.clone()));
+    return miss;
+  }
+  const response = iconResponse(result);
+  ctx.waitUntil(cache.put(cacheKey, response.clone()));
+  return response;
+}
+
+// 成功结果响应：30 天缓存 + 探测时间戳（SWR 判断重探周期用）
+function iconResponse(result) {
+  return new Response(result.buffer, {
+    headers: {
+      ...SECURITY_HEADERS,
+      'Content-Type': result.contentType,
+      'Cache-Control': `public, max-age=${CACHE_TTL}`,
+      'X-Favicon-Source': result.source,
+      'X-Fetched-At': String(Date.now())
+    }
+  });
+}
+
+// 并发探测各源，取最先返回有效图片的一个（单源 3 秒超时，总耗时上限 5 秒，含 body 读取）：
+// 1. 目标站首页 HTML 图标声明（清晰度与覆盖率最优）
+// 2. 目标站 /favicon.ico 直连
+// 3-5. favicon.im / DuckDuckGo / Google s2（Cloudflare 边缘可达性好，兜底互补）
+async function probeIcon(domain) {
+  const factories = [
+    signal => probeHtmlIcon(domain, signal),
+    signal => probeUrl(`https://${domain}/favicon.ico`, signal),
+    signal => probeUrl(`https://favicon.im/${domain}`, signal),
+    signal => probeUrl(`https://icons.duckduckgo.com/ip3/${domain}.ico`, signal),
+    signal => probeUrl(`https://www.google.com/s2/favicons?domain=${domain}&sz=32`, signal)
+  ];
+
+  // 总预算定时器：到点 abort 全部在途探测（含 body 流式读取），防止该端点被滴流拖住
+  const budget = new AbortController();
+  const budgetTimer = setTimeout(() => budget.abort(), TOTAL_BUDGET_MS);
+  try {
+    return await raceProbes(factories, budget.signal);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(budgetTimer);
+  }
+}
+
+// SWR 后台重探：成功覆盖缓存（X-Fetched-At 重置），失败保留旧图不覆盖
+async function refreshIcon(domain, cache, cacheKey) {
+  const result = await probeIcon(domain);
+  if (!result) return;
+  await cache.put(cacheKey, iconResponse(result));
+}
